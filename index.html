@@ -65,9 +65,10 @@
 
 <!-- ===================== Pantalla 1: inicio ===================== -->
 <section class="pantalla activa" id="pInicio">
-  <header><small>Encuesta Teziutlán · Noviembre 2026 · v11.1</small><h1>Iniciar entrevista</h1></header>
+  <header><small>Encuesta Teziutlán · Noviembre 2026 · v12</small><h1>Iniciar entrevista</h1></header>
   <main>
     <div class="card hidden" id="cfgError"><p class="err" style="margin:0"></p></div>
+    <div class="card hidden" id="avisoNav"><p class="warn" style="margin:0"><b>Este navegador puede cortar la grabación.</b> Abre esta página en <b>Chrome</b>: toca ⋮ (arriba a la derecha) → «Abrir en Chrome» o copia la liga y pégala en Chrome.</p></div>
 
     <div class="card">
       <div class="nip hidden" id="nipFijo">
@@ -105,14 +106,14 @@
         <li>Al enviar el cuestionario, cierra su pestaña y toca <b>Terminar entrevista</b> para que el audio se suba.</li>
       </ol>
     </div>
-    <details class="card" id="planB">
+    <details class="card" id="planB" open>
       <summary class="lbl" style="cursor:pointer;">¿No funciona la grabación o el GPS? (plan B)</summary>
       <p class="meta" style="margin:10px 0;">Úsalo solo si «Iniciar entrevista» falla. El cuestionario se abre con tu NIP, <b>sin GPS y sin grabación</b>. Avisa a tu supervisor para anotarlo en Validación.</p>
-      <button class="sec" id="btnPlanB">Abrir cuestionario sin grabación</button>
+      <a class="sec" id="btnPlanB" href="https://docs.google.com/forms/d/e/1FAIpQLSfp-qum-MyWytu6XfQxT1IaI9XeCAvB09BRvXefO0eOSR5wsg/viewform?usp=pp_url&amp;entry.1247317915=SIN+GPS&amp;entry.2044936699=SIN+GPS&amp;entry.962450156=SIN+GPS&amp;entry.596069715=NO" style="display:block;text-align:center;text-decoration:none;border-radius:14px;">Abrir cuestionario sin grabación</a>
     </details>
     <p class="meta" id="contador"></p>
   </main>
-  <footer>versión 11.1 (27-nov-2026)</footer>
+  <footer>Versión 12 (28-nov-2026) · grabación sin límite de tiempo<br><a href="diagnostico.html" style="color:#2E75B6;">Probar este celular</a></footer>
 </section>
 
 <!-- ===================== Pantalla 2: entrevista ===================== -->
@@ -128,7 +129,9 @@
       <div class="reloj" id="reloj">00:00</div>
       <div class="meta" id="relojSub"></div>
     </div>
+    <div class="card hidden" id="avisoRec"><p class="err" style="margin:0" id="avisoRecTxt"></p></div>
     <button class="big" id="abrirForm">Abrir cuestionario</button>
+    <a class="big hidden" id="linkForm" target="_blank" rel="noopener" style="display:block;text-align:center;text-decoration:none;border-radius:14px;">Toca aquí para abrir el cuestionario</a>
     <div class="card col">
       <div class="paso"><b class="n">1</b><span>Toca <b>Abrir cuestionario</b>. Se abre en otra pestaña con tus datos ya llenos.</span></div>
       <div class="paso"><b class="n">2</b><span>Aplica la entrevista y toca <b>Enviar</b> hasta ver «Entrevista guardada».</span></div>
@@ -236,6 +239,7 @@ async function juntarSesion(id) {
     const r = t.objectStore('trozos').index('sesion').getAll(id);
     r.onsuccess = () => ok(r.result); r.onerror = () => mal(r.error);
   });
+  if (s && !s.segundos && s.t0 && trozos.length) s.segundos = Math.round(trozos.length * 5);
   if (s && trozos.length) {
     const blob = new Blob(trozos.map(x => x.blob), { type: s.mime });
     await tx(['pendientes'], 'readwrite', t => t.objectStore('pendientes').put({ id, meta: s, blob }));
@@ -338,7 +342,7 @@ $('continuar').onclick = () => { sesion.pos = mejor; pedirConsentimiento(); };
 
 /* ---------------- Consentimiento y grabación ---------------- */
 function pedirConsentimiento() { ver('acciones', false); estado('Ubicación lista.', 'ok'); ver('vConsent', true); }
-$('consNo').onclick = () => { ver('vConsent', false); sesion.graba = false; abrirEntrevista(); };
+$('consNo').onclick = () => { ver('vConsent', false); sesion.graba = false; sesion.t0 = Date.now(); abrirEntrevista(); guardarSesionActiva(); };
 $('consSi').onclick = async () => {
   ver('vConsent', false); sesion.graba = true;
   try { await empezarGrabacion(); }
@@ -352,30 +356,98 @@ function elegirFormato() {
   if (!window.MediaRecorder) return '';
   return opciones.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || '';
 }
+/* La grabación no tiene límite de tiempo. Si el celular la detiene (pestaña en segundo plano,
+   falta de memoria, llamada), al regresar a esta página se reanuda sola como "parte 2, 3…".
+   Cada parte se guarda en el celular cada 5 segundos y se sube como un audio aparte. */
+function idParte(n) { return sesion.id + '-p' + n; }
+function inicioParte(n) { return n > 1 ? sesion.inicio + ' p' + n : sesion.inicio; }
 async function empezarGrabacion() {
+  sesion.partes = sesion.partes || 0;
+  sesion.grabadoAntes = sesion.grabadoAntes || 0;
+  if (!sesion.t0) sesion.t0 = Date.now();
+  await nuevaParte();
+  activarSonidoGuardia();
+  pedirPantallaEncendida();
+  guardarSesionActiva();
+}
+async function nuevaParte() {
   flujo = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
   const mime = elegirFormato();
   grabador = new MediaRecorder(flujo, mime ? { mimeType: mime, audioBitsPerSecond: BITRATE } : { audioBitsPerSecond: BITRATE });
   sesion.mime = grabador.mimeType || mime || 'audio/webm';
-  await tx(['sesiones'], 'readwrite', t => t.objectStore('sesiones').put({ id: sesion.id, nip: sesion.nip, fecha: sesion.fecha, inicio: sesion.inicio, mime: sesion.mime }));
-  grabador.ondataavailable = (e) => { if (e.data && e.data.size) guardarTrozo(sesion.id, e.data); };
-  grabador.start(10000);   // guarda un trozo cada 10 s
-  sesion.t0 = Date.now();
-  pedirPantallaEncendida();
+  sesion.partes += 1;
+  const n = sesion.partes, id = idParte(n);
+  sesion.parteActual = id; sesion.tParte = Date.now();
+  await tx(['sesiones'], 'readwrite', t => t.objectStore('sesiones').put({ id, nip: sesion.nip, fecha: sesion.fecha, inicio: inicioParte(n), mime: sesion.mime, t0: sesion.tParte }));
+  grabador.ondataavailable = (e) => { if (e.data && e.data.size) guardarTrozo(id, e.data); };
+  grabador.onerror = () => { alertaGrab('La grabación tuvo un error. Se intentará reanudar.'); };
+  flujo.getAudioTracks().forEach(tr => { tr.onended = () => alertaGrab('El celular apagó el micrófono. Se reanudará al volver a esta página.'); });
+  grabador.start(5000);   // guarda un trozo cada 5 s
+  guardarSesionActiva();
+}
+function grabando() {
+  return !!(grabador && grabador.state === 'recording' && flujo && flujo.getAudioTracks().some(t => t.readyState === 'live'));
+}
+let reanudando = false;
+async function revisarGrabacion() {
+  if (!sesion || !sesion.graba || reanudando || grabando() || document.visibilityState !== 'visible') return;
+  reanudando = true;
+  try {
+    if (grabador && grabador.state !== 'inactive') { try { grabador.stop(); } catch (e) {} }
+    if (sesion.tParte) sesion.grabadoAntes += Math.round((Date.now() - sesion.tParte) / 1000);
+    await nuevaParte();
+    activarSonidoGuardia(); pedirPantallaEncendida();
+    alertaGrab('La grabación se había detenido y se reanudó (parte ' + sesion.partes + '). Sigue normal.');
+  } catch (e) {
+    alertaGrab('La grabación se detuvo y no se pudo reanudar sola. Toca aquí para reanudar.', true);
+  } finally { reanudando = false; }
+}
+function alertaGrab(txt, tocar) {
+  $('avisoRecTxt').textContent = txt; ver('avisoRec', true);
+  $('avisoRec').onclick = tocar ? () => { ver('avisoRec', false); revisarGrabacion(); } : () => ver('avisoRec', false);
+}
+/* Sonido de guardia: un tono grave casi inaudible que mantiene la página "activa" para que
+   Android no la congele mientras el encuestador está en la pestaña del cuestionario. */
+let audioCtx = null;
+function activarSonidoGuardia() {
+  try {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+      audioCtx = new AC();
+      const osc = audioCtx.createOscillator(), g = audioCtx.createGain();
+      osc.frequency.value = 25; g.gain.value = 0.004;
+      osc.connect(g); g.connect(audioCtx.destination); osc.start();
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    if ('mediaSession' in navigator) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Grabando entrevista', artist: 'Encuesta Teziutlán' });
+  } catch (e) {}
+}
+function apagarSonidoGuardia() { try { if (audioCtx) audioCtx.close(); } catch (e) {} audioCtx = null; }
+function guardarSesionActiva() {
+  if (!sesion) { LS.del('sesionActiva'); return; }
+  const s2 = Object.assign({}, sesion);
+  s2.posGuardada = sesion.pos ? { latitude: sesion.pos.coords.latitude, longitude: sesion.pos.coords.longitude, accuracy: sesion.pos.coords.accuracy } : null; delete s2.pos;
+  LS.set('sesionActiva', JSON.stringify(s2));
 }
 async function pedirPantallaEncendida() { try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && grabador && grabador.state === 'recording') pedirPantallaEncendida(); });
+document.addEventListener('visibilitychange', () => {
+  if (!grabador) return;
+  if (document.visibilityState === 'hidden') { try { if (grabador.state === 'recording') grabador.requestData(); } catch (e) {} }
+  else { pedirPantallaEncendida(); activarSonidoGuardia(); revisarGrabacion(); }
+});
+window.addEventListener('pagehide', () => { try { if (grabador && grabador.state === 'recording') grabador.requestData(); } catch (e) {} });
 window.addEventListener('beforeunload', (e) => { if (grabador && grabador.state === 'recording') { e.preventDefault(); e.returnValue = ''; } });
 
 function detenerGrabacion() {
   return new Promise((ok) => {
-    if (!grabador || grabador.state === 'inactive') return ok();
-    grabador.onstop = async () => {
+    apagarSonidoGuardia();
+    try { if (wakeLock) wakeLock.release(); } catch (e) {}
+    if (!grabador || grabador.state === 'inactive') { if (flujo) flujo.getTracks().forEach(t => t.stop()); return ok(); }
+    grabador.onstop = () => {
       if (flujo) flujo.getTracks().forEach(t => t.stop());
-      try { if (wakeLock) await wakeLock.release(); } catch (e) {}
-      // pequeña espera para que el último trozo termine de guardarse
-      setTimeout(ok, 600);
+      setTimeout(ok, 800);   // espera a que el último trozo termine de guardarse
     };
+    try { grabador.requestData(); } catch (e) {}
     grabador.stop();
   });
 }
@@ -396,11 +468,11 @@ function urlFormulario() {
   url.search = nuevos.toString();
   return url.toString();
 }
-function abrirEntrevista() {
+function abrirEntrevista(restaurando) {
   const hoy = new Date().toDateString(), c = JSON.parse(LS.get('conteo') || '{}');
-  LS.set('conteo', JSON.stringify({ dia: hoy, n: (c.dia === hoy ? c.n : 0) + 1 }));
+  if (!restaurando) LS.set('conteo', JSON.stringify({ dia: hoy, n: (c.dia === hoy ? c.n : 0) + 1 }));
   sesion.url = urlFormulario();
-  $('abrirForm').textContent = 'Abrir cuestionario';
+  $('abrirForm').textContent = 'Abrir cuestionario'; ver('abrirForm', true); ver('linkForm', false); ver('avisoRec', false);
   $('pInicio').classList.remove('activa'); $('pEntrevista').classList.add('activa'); window.scrollTo(0, 0);
   const gps = sesion.pos ? 'GPS ' + Math.round(sesion.pos.coords.accuracy) + ' m' : 'SIN GPS';
   $('punto').classList.toggle('on', !!sesion.graba);
@@ -410,7 +482,8 @@ function abrirEntrevista() {
       const s = Math.floor((Date.now() - sesion.t0) / 1000), t = dos(Math.floor(s / 60)) + ':' + dos(s % 60);
       $('recTxt').textContent = 'Grabando ' + t; $('reloj').textContent = t; $('reloj').classList.add('on');
       $('relojLbl').textContent = 'Tiempo de grabación';
-      $('relojSub').textContent = grabador && grabador.state === 'recording' ? 'El micrófono está activo.' : 'La grabación se detuvo.';
+      $('relojSub').textContent = grabando() ? 'El micrófono está activo' + (sesion.partes > 1 ? ' · parte ' + sesion.partes : '') + '. Sin límite de tiempo.' : 'La grabación se detuvo: reanudando…';
+      if (!grabando()) revisarGrabacion();
     } else {
       $('recTxt').textContent = alertaBarra ? 'Sin grabación (error de micrófono)' : 'Sin grabación';
       $('reloj').textContent = '—'; $('reloj').classList.remove('on');
@@ -422,9 +495,12 @@ function abrirEntrevista() {
 }
 $('abrirForm').onclick = () => {
   if (!sesion || !sesion.url) return;
-  const w = window.open(sesion.url, '_blank');
-  if (!w) location.assign(sesion.url);   // si el navegador bloquea pestañas nuevas
-  sesion.abierto = true;
+  let w = null;
+  try { w = window.open(sesion.url, '_blank'); } catch (e) {}
+  if (!w) {   // el navegador bloqueó la pestaña nueva: NO salir de esta página (se cortaría el audio)
+    $('linkForm').href = sesion.url; ver('linkForm', true); ver('abrirForm', false);
+  }
+  sesion.abierto = true; guardarSesionActiva();
   $('abrirForm').textContent = 'Volver a abrir el cuestionario';
 };
 // Al regresar a esta pestaña después de abrir el cuestionario, preguntar si ya se envió
@@ -439,9 +515,10 @@ $('termSi').onclick = async () => {
   if (sesion && sesion.graba) {
     estado('Guardando el audio…');
     await detenerGrabacion();
-    const segundos = Math.round((Date.now() - sesion.t0) / 1000);
-    await tx(['sesiones'], 'readwrite', t => t.objectStore('sesiones').put({ id: sesion.id, nip: sesion.nip, fecha: sesion.fecha, inicio: sesion.inicio, mime: sesion.mime, segundos }));
-    await juntarSesion(sesion.id);
+    const np = sesion.partes || 1, ult = idParte(np);
+    const segundos = Math.round((Date.now() - (sesion.tParte || sesion.t0)) / 1000);
+    await tx(['sesiones'], 'readwrite', t => t.objectStore('sesiones').put({ id: ult, nip: sesion.nip, fecha: sesion.fecha, inicio: inicioParte(np), mime: sesion.mime, segundos }));
+    for (let k = 1; k <= np; k++) await juntarSesion(idParte(k));
     estado('Entrevista terminada. Subiendo el audio…', 'ok');
     await subirPendientes();
     const n = await tx(['pendientes'], 'readonly', t => req(t.objectStore('pendientes').count()));
@@ -449,14 +526,20 @@ $('termSi').onclick = async () => {
   } else {
     estado('Entrevista terminada. Listo para la siguiente vivienda.', 'ok');
   }
-  grabador = null; flujo = null; sesion = null; alertaBarra = '';
+  grabador = null; flujo = null; sesion = null; alertaBarra = ''; LS.del('sesionActiva');
+  ver('avisoRec', false); ver('linkForm', false); ver('abrirForm', true);
 };
 
 /* ---------------- Arranque ---------------- */
-$('iniciar').onclick = iniciar;
-$('btnPlanB').onclick = function () {
+$('iniciar').onclick = function () {
+  estado('Iniciando…');
+  try { iniciar(); }
+  catch (e) { estado('No se pudo iniciar en este navegador: ' + (e && e.message ? e.message : e) + '. Usa el plan B de abajo o abre la página en Firefox u Opera.', 'err'); $('iniciar').disabled = false; }
+};
+$('btnPlanB').onclick = function (ev) {
   const nip = nipActual() || ($('nipInput').value || '').trim();
-  if (!nip) { alert('Primero escribe tu NIP.'); $('nipInput').focus(); return; }
+  if (!nip) return true;   /* sin NIP: abre la liga fija y el NIP se escribe en el formulario */
+  ev.preventDefault();
   LS.set('nip', nip);
   const d = new Date(), url = new URL(PLANTILLA);
   const valores = { [PH.nip]: nip, [PH.lat]: 'SIN GPS', [PH.lon]: 'SIN GPS', [PH.acc]: 'SIN GPS', [PH.ini]: hhmmss(d), [PH.grab]: 'NO' };
@@ -473,7 +556,30 @@ $('btnPlanB').onclick = function () {
   if (PLANTILLA.indexOf('http') !== 0) $('iniciar').disabled = true;
 })();
 pintarNip();
-abrirDB().then(recuperarHuerfanas).then(subirPendientes).catch(() => {});
+(function avisoNavegador() {
+  const ua = navigator.userAgent || '';
+  if (/; wv\)|HuaweiBrowser|HeyTapBrowser|MiuiBrowser|FBAN|FBAV|Instagram|Line\//.test(ua)) ver('avisoNav', true);
+})();
+/* Si la página se cerró o recargó a media entrevista, regresa a la pantalla de entrevista y
+   sigue grabando como parte nueva. Lo ya grabado se sube como parte 1. */
+async function restaurarSesion() {
+  let s0 = null; try { s0 = JSON.parse(LS.get('sesionActiva') || 'null'); } catch (e) {}
+  if (!s0 || !s0.t0 && !s0.inicio) return;
+  if (!s0.t0 || Date.now() - s0.t0 > 3 * 3600 * 1000) { LS.del('sesionActiva'); return; }   // más de 3 h: se descarta
+  reanudando = true;   // evita que el reloj arranque otra parte al mismo tiempo
+  sesion = s0; sesion.pos = s0.posGuardada ? { coords: s0.posGuardada } : null;
+  abrirEntrevista(true); if (s0.url) sesion.url = s0.url;
+  sesion.abierto = !!s0.abierto;
+  if (sesion.graba) {
+    if (sesion.tParte) sesion.grabadoAntes = (sesion.grabadoAntes || 0) + Math.round((Date.now() - sesion.tParte) / 1000);
+    try { await nuevaParte(); activarSonidoGuardia(); pedirPantallaEncendida();
+          alertaGrab('La página se había cerrado. Se reanudó la grabación (parte ' + sesion.partes + '). Sigue con la entrevista.'); }
+    catch (e) { alertaGrab('La página se había cerrado. Toca aquí para reanudar la grabación.', true); }
+  }
+  reanudando = false;
+}
+document.addEventListener('click', () => { if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume(); }, true);
+abrirDB().then(recuperarHuerfanas).then(restaurarSesion).then(subirPendientes).catch(() => {});
 </script>
 </body>
 </html>
